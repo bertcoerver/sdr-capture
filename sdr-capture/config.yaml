@@ -5,7 +5,7 @@
 # published image and copy one script into it", so it takes seconds, and no
 # image of our own has to be published anywhere.
 name: SDR capture
-version: "0.1.0"
+version: "0.1.1"
 slug: sdr_capture
 description: Record and analyse unknown radio bursts with rtl_433, to files in /share
 url: https://github.com/bertcoerver/sdr-capture
