@@ -1,0 +1,17 @@
+# Household-specific notes: radio addresses, meter serials, location, account details.
+private/
+
+# Captures and recordings: large, and they contain this household's radio traffic.
+*.cu8
+*.cs8
+*.cf32
+*.sigmf-*
+analyzer.log
+decoded.json
+frames.jsonl
+runs/
+
+# Local clutter
+.DS_Store
+__pycache__/
+*.pyc
