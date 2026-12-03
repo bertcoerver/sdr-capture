@@ -36,4 +36,15 @@ rtl_433 \
   $EXTRA \
   2>&1 | tee -a analyzer.log || rc=$?
 
+# Most likely failure: the stick isn't visible inside the container. Say what is.
+if grep -q "No supported devices" analyzer.log 2>/dev/null; then
+  bashio::log.error "rtl_433 found no SDR stick. USB devices visible to this add-on:"
+  for d in /sys/bus/usb/devices/*; do
+    [ -f "$d/idVendor" ] || continue
+    bashio::log.error "  $(cat "$d/idVendor"):$(cat "$d/idProduct") $(cat "$d/manufacturer" 2>/dev/null) $(cat "$d/product" 2>/dev/null)"
+  done
+  bashio::log.error "An RTL-SDR stick shows up as 0bda:2838 (or 0bda:2832). /dev/bus/usb:"
+  ls -lR /dev/bus/usb 2>&1 | while read -r line; do bashio::log.error "  $line"; done
+fi
+
 bashio::exit.nok "rtl_433 stopped (exit ${rc})"
