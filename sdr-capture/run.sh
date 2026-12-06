@@ -27,9 +27,13 @@ bashio::log.info "Writing to ${OUT}"
 # here rather than have the script stop silently on the pipeline.
 rc=0
 # shellcheck disable=SC2086  # EXTRA is meant to split into separate arguments
+# -A must come first. rtl_433 reads -A's (non-existent) argument from getopt's
+# optarg, which musl (Alpine, this image) leaves pointing at the previous
+# option's argument: after `-Y minsnr=12` that parses as 0 and silently turns
+# the analyzer off. Before any other option, optarg is still NULL.
 rtl_433 \
-  -f "$FREQ" -s "$RATE" -g "$GAIN" -Y "minsnr=${MINSNR}" \
   -A \
+  -f "$FREQ" -s "$RATE" -g "$GAIN" -Y "minsnr=${MINSNR}" \
   -S "$SAVE" \
   -M time:iso:usec -M level -M noise:600 \
   -F json:decoded.json -F kv \
