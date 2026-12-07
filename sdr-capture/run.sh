@@ -27,12 +27,15 @@ bashio::log.info "Writing to ${OUT}"
 # here rather than have the script stop silently on the pipeline.
 rc=0
 # shellcheck disable=SC2086  # EXTRA is meant to split into separate arguments
-# -A must come first. rtl_433 reads -A's (non-existent) argument from getopt's
-# optarg, which musl (Alpine, this image) leaves pointing at the previous
-# option's argument: after `-Y minsnr=12` that parses as 0 and silently turns
-# the analyzer off. Before any other option, optarg is still NULL.
+# The analyzer is switched on through a config file, not with -A. rtl_433 reads
+# -A's (non-existent) argument from getopt's optarg, and musl (Alpine, this
+# image) never clears optarg: it still holds an earlier option's argument, even
+# with -A first, because rtl_433 walks the options once before parsing them.
+# That argument parses as 0 and silently turns the analyzer off.
+echo "analyze_pulses true" > rtl_433.conf
+
 rtl_433 \
-  -A \
+  -c rtl_433.conf \
   -f "$FREQ" -s "$RATE" -g "$GAIN" -Y "minsnr=${MINSNR}" \
   -S "$SAVE" \
   -M time:iso:usec -M level -M noise:600 \
