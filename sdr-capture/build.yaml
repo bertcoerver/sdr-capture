@@ -1,6 +1,7 @@
 # Base image per architecture: the published image of the rtl_433 add-on
 # (https://github.com/pbkhrv/rtl_433-hass-addons), which has rtl_433 25.12,
-# librtlsdr, bashio and s6-overlay already in it.
+# librtlsdr, bashio and s6-overlay already in it. The Dockerfile adds the
+# rtl-sdr tools (rtl_power) on top.
 build_from:
   aarch64: ghcr.io/pbkhrv/rtl_433-hass-addons-rtl_433-aarch64:0.7.0
   amd64: ghcr.io/pbkhrv/rtl_433-hass-addons-rtl_433-amd64:0.7.0

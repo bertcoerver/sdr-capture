@@ -2,12 +2,12 @@
 #
 # There is no `image:` here on purpose: Supervisor builds the add-on on the
 # host from the Dockerfile. That build is only "pull the rtl_433 add-on's
-# published image and copy one script into it", so it takes seconds, and no
-# image of our own has to be published anywhere.
+# published image, add the rtl-sdr tools and copy one script into it", so it
+# takes seconds, and no image of our own has to be published anywhere.
 name: SDR capture
-version: "0.1.3"
+version: "0.2.0"
 slug: sdr_capture
-description: Record and analyse unknown radio bursts with rtl_433, to files in /share
+description: Record radio activity with an RTL-SDR stick, to files in /share - band power over time (rtl_power) or burst analysis (rtl_433)
 url: https://github.com/bertcoerver/sdr-capture
 
 # The base image is published for these two only (Raspberry Pi 4/5 on 64-bit
@@ -31,26 +31,48 @@ map:
   - share:rw
 
 options:
+  mode: power
+  power_range: "866.6M:869.0M:25k"
+  power_interval: 1
+  gain: "17.9"
   frequency: 868.95M
   sample_rate: 2400k
-  gain: "17.9"
   min_snr: 12
   save_signals: unknown
   extra_args: ""
 
 schema:
-  # Centre frequency. 868.95M with 2400k covers ~867.75–870.15 MHz.
-  frequency: str
-  # 2400k is the most an RTL-SDR stick does reliably.
-  sample_rate: str
+  # power:   log the power per frequency slice with rtl_power (weak or long
+  #          signals, e.g. LoRa).
+  # analyze: detect, analyse and save individual bursts with rtl_433.
+  mode: list(power|analyze)
+
+  # --- power mode ---
+  # lower:upper:bin, as rtl_power's -f. A range of at most 2.8 MHz is sampled
+  # in one piece, without hopping, so nothing in it is missed. The default is
+  # centred on 867.8 MHz: all eight usual LoRaWAN EU868 channels
+  # (867.1–868.5 MHz) plus io-homecontrol's 868.25 and 868.95 MHz.
+  power_range: str
+  # Seconds per CSV line (rtl_power averages over it; 1 is its minimum).
+  power_interval: int(1,3600)
+
+  # --- both modes ---
   # Tuner gain in dB, or 0 for automatic. Must be one of the tuner's own
   # steps; for the FC0012 those are -9.9 -4.0 7.1 17.9 19.2. Automatic gain
   # triggered on noise ~15 times a minute in testing.
   gain: str
+
+  # --- analyze mode ---
+  # Centre frequency. 868.95M with 2400k covers ~867.75–870.15 MHz.
+  frequency: str
+  # 2400k is the most an RTL-SDR stick does reliably.
+  sample_rate: str
   # Ignore bursts weaker than this many dB above the noise floor.
   min_snr: float
   # Save the raw samples (.cu8) of: unknown bursts (ones no rtl_433 decoder
   # recognises), all of them, only known ones, or none.
   save_signals: list(unknown|all|known|none)
-  # Anything else to pass to rtl_433, e.g. "-R 0" to turn all decoders off.
+
+  # Anything else to pass to rtl_power or rtl_433, e.g. "-R 0" to turn all of
+  # rtl_433's decoders off.
   extra_args: str?
