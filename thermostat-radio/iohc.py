@@ -10,6 +10,10 @@ every byte UART-framed (start 0, 8 data bits LSB first, stop 1), 38.4 kbit/s FSK
 Written because rtl_433's own decoder fails here: the thermostat is close enough
 to overload the stick (most samples clipped), and the FSK slicer below copes
 with that where rtl_433's does not.
+
+One burst often holds two frames: in the two-way mode the heat pump answers
+within a millisecond of the thermostat's frame, on the same channel, so there
+is no silence between them. decode_frames() reads them all.
 """
 import numpy as np
 
@@ -27,7 +31,10 @@ def find_bursts(x, fs, factor=4.0, noise=None):
     if n == 0:
         return [], noise
     p = np.abs(x[: n * blk]).reshape(n, blk).max(1)
-    noise = float(np.median(p)) if noise is None else noise
+    # The quietest fifth, not the median: during an exchange more than half of
+    # the time is signal.
+    quiet = float(np.percentile(p, 20))
+    noise = quiet if noise is None else noise
     active = np.flatnonzero(p > factor * noise)
     out, start, prev = [], None, None
     for i in active:
@@ -38,14 +45,7 @@ def find_bursts(x, fs, factor=4.0, noise=None):
         prev = i
     if start is not None:
         out.append((max(0, (start - 1) * blk), min(len(x), (prev + 2) * blk)))
-    return out, float(np.median(p))
-
-
-def _lowpass(sig, cutoff, fs):
-    n = 129
-    t = np.arange(n) - (n - 1) / 2
-    h = np.sinc(2 * cutoff / fs * t) * np.hamming(n)
-    return np.convolve(sig, h / h.sum(), mode="same")
+    return out, quiet
 
 
 def crc16_kermit(data):
@@ -55,31 +55,6 @@ def crc16_kermit(data):
         for _ in range(8):
             crc = (crc >> 1) ^ 0x8408 if crc & 1 else crc >> 1
     return crc
-
-
-def _bits(seg, fs, baud):
-    spec = np.abs(np.fft.fft(seg, 1 << 16))
-    freqs = np.fft.fftfreq(1 << 16, 1 / fs)
-    fpk = float(freqs[spec.argmax()])
-    t = np.arange(len(seg)) / fs
-    y = _lowpass(seg * np.exp(-2j * np.pi * fpk * t), 100e3, fs)
-    inst = np.angle(y[1:] * np.conj(y[:-1])) * fs / (2 * np.pi)
-    inst = np.convolve(inst, np.ones(41) / 41, mode="same")  # 41 samples: best on the heat pump's short frames
-    centre = (np.percentile(inst, 10) + np.percentile(inst, 90)) / 2
-    hard = inst > centre
-    spb = fs / baud
-    trans = np.flatnonzero(np.diff(hard.astype(np.int8))) + 1
-    bits, ti = [], 0
-    pos = float(trans[0]) if len(trans) else 0.0
-    while pos + spb / 2 < len(hard):
-        bits.append("1" if hard[int(pos + spb / 2)] else "0")
-        nxt = pos + spb
-        while ti < len(trans) and trans[ti] < pos + spb / 2:
-            ti += 1
-        if ti < len(trans) and abs(trans[ti] - nxt) < spb / 3:
-            nxt = float(trans[ti])
-        pos = nxt
-    return fpk, "".join(bits)
 
 
 def _uart(bits, pos):
@@ -114,21 +89,89 @@ def parse(frame):
     return d
 
 
-def decode_burst(seg, fs, baud=38400):
-    """Return (freq_offset_hz, parsed_frame_or_None, info)."""
-    if len(seg) < fs * 0.002:
-        return None, None, "short"
-    fpk, bits = _bits(seg, fs, baud)
-    for bb in (bits, bits.translate(str.maketrans("01", "10"))):
-        k = bb.find(SYNC)
-        if k < 0:
-            continue
-        data = _uart(bb, k + len(SYNC))
-        if not data:
-            continue
-        msg_len = data[0] & 0x1F
-        frame = data[: msg_len + 3]
-        if len(frame) == msg_len + 3 and msg_len >= 8 and crc16_kermit(frame) == 0:
-            return fpk, parse(frame), "ok"
-        return fpk, None, "crc " + bytes(frame).hex()
-    return fpk, None, "nosync"
+BAUD = 38400
+DECIMATE = 4            # the bits are sliced at a quarter of the sample rate
+WINDOW = 0.036          # seconds looked at per frame: the longest one and some
+# Samples (after decimating) the frequency is averaged over before slicing.
+# 10 reads most frames; the others each recover some that 10 does not, mostly
+# the heat pump's, which start right behind the thermostat's much stronger ones.
+SMOOTHINGS = (10, 8, 12, 14, 6)
+
+
+def _baseband(seg, fs):
+    """Centre seg on its strongest tone and keep +-100 kHz around it, at a
+    quarter of the rate. One FFT does the tuning, the filter and the peak."""
+    n = len(seg)
+    nfft = -(-n // 4096) * 4096
+    spec = np.fft.fft(seg, nfft)
+    k = int(np.abs(spec).argmax())
+    fpk = (k if k < nfft // 2 else k - nfft) * fs / nfft
+    m = nfft // DECIMATE
+    idx = (k + np.fft.fftfreq(m, 1 / m).astype(int)) % nfft
+    f = np.abs(np.fft.fftfreq(m, DECIMATE / fs))
+    taper = np.clip((130e3 - f) / 60e3, 0, 1)       # flat to 70 kHz, gone at 130
+    return fpk, np.fft.ifft(spec[idx] * taper)[: n // DECIMATE]
+
+
+def _slice(inst, spb):
+    """Bits from the instantaneous frequency, the clock following the bit
+    transitions. Returns the bits and where each starts, in samples of inst."""
+    centre = (np.percentile(inst, 10) + np.percentile(inst, 90)) / 2
+    hard = inst > centre
+    trans = np.flatnonzero(np.diff(hard.astype(np.int8))) + 1
+    bits, where, ti = [], [], 0
+    pos = float(trans[0]) if len(trans) else 0.0
+    while pos + spb / 2 < len(hard):
+        bits.append("1" if hard[int(pos + spb / 2)] else "0")
+        where.append(pos)
+        nxt = pos + spb
+        while ti < len(trans) and trans[ti] < pos + spb / 2:
+            ti += 1
+        if ti < len(trans) and abs(trans[ti] - nxt) < spb / 3:
+            nxt = float(trans[ti])
+        pos = nxt
+    return "".join(bits), where
+
+
+def _first_frame(seg, fs):
+    """The first CRC-checked frame in seg: (freq offset, bytes, first sample,
+    sample after its end). bytes is None when there is none."""
+    fpk, y = _baseband(seg, fs)
+    raw = np.angle(y[1:] * np.conj(y[:-1]))
+    spb = fs / DECIMATE / BAUD
+    for smooth in SMOOTHINGS:
+        bits, where = _slice(np.convolve(raw, np.ones(smooth) / smooth, mode="same"), spb)
+        best = None
+        for bb in (bits, bits.translate(str.maketrans("01", "10"))):
+            k = bb.find(SYNC)
+            while k >= 0:
+                data = _uart(bb, k + len(SYNC))
+                if data:
+                    n = (data[0] & 0x1F) + 3
+                    frame = data[:n]
+                    if len(frame) == n and n >= 11 and crc16_kermit(frame) == 0:
+                        if best is None or k < best[0]:
+                            best = (k, k + len(SYNC) + 10 * n, frame)
+                        break
+                k = bb.find(SYNC, k + 1)
+        if best:
+            start = int(where[best[0]] * DECIMATE)
+            end = int(where[min(best[1], len(where) - 1)] * DECIMATE)
+            return fpk, best[2], start, end
+    return fpk, None, 0, 0
+
+
+def decode_frames(seg, fs):
+    """Every frame in a burst: [(freq offset in Hz, sample its sync starts at,
+    parsed frame)], and the offset of the burst's strongest tone."""
+    out, pos, window = [], 0, int(WINDOW * fs)
+    first_fpk = None
+    while len(seg) - pos >= fs * 0.002 and len(out) < 8:
+        fpk, frame, start, end = _first_frame(seg[pos : pos + window], fs)
+        if first_fpk is None:
+            first_fpk = fpk
+        if frame is None:
+            break
+        out.append((fpk, pos + start, parse(frame)))
+        pos += end
+    return out, first_fpk

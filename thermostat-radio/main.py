@@ -18,6 +18,7 @@ Receive-only: nothing here can transmit, and an RTL-SDR stick cannot either.
 import argparse
 import json
 import os
+import queue
 import select
 import subprocess
 import sys
@@ -37,6 +38,7 @@ FS = 2.4e6              # wide enough for all three
 CHUNK = int(FS * 0.5)   # samples per round
 LOOK = int(FS * 0.05)   # kept back for a burst that straddles two rounds
 STALL = 30              # seconds without samples before rtl_sdr is restarted
+BACKLOG = 60            # half seconds of samples that may wait to be decoded
 REPEAT = 60             # seconds between repeats of unchanged states
 
 
@@ -255,8 +257,8 @@ class Recorder:
         self._append(t, "power-{}.csv", f"{self._stamp(t)},{state}")
 
     def burst(self, t, mhz, level, ms, info, segment):
-        """A burst that is not a frame. Short ones are interference: skipped."""
-        if ms < 1.5 or not (self.frames or self.undecoded):
+        """A burst no frame was found in."""
+        if not (self.frames or self.undecoded):
             return
         record = {"time": self._stamp(t), "mhz": mhz, "level": level, "ms": ms,
                   "undecoded": info}
@@ -317,6 +319,36 @@ def samples(command):
         "add-on (SDR capture, rtl_433) using it?")
 
 
+def buffered(source):
+    """The same half seconds, read by a thread of their own.
+
+    While the thermostat and the heat pump talk, decoding takes longer than
+    the talking does. rtl_sdr throws samples away when nobody reads them, so
+    the reading must not wait for the decoding: the half seconds queue up
+    here, with the time they arrived, and the decoding catches up after.
+    """
+    waiting = queue.Queue()
+    dropped = [0]
+
+    def read():
+        for item in source:
+            if waiting.qsize() >= BACKLOG:
+                dropped[0] += 1         # never seen on a Pi 4; a safety valve
+                continue
+            waiting.put(item)
+        waiting.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+    while True:
+        item = waiting.get()
+        if item is None:
+            return
+        if dropped[0]:
+            log(f"decoding fell behind: {dropped[0]} half seconds of samples skipped")
+            dropped[0] = 0
+        yield item
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--options", default="/data/options.json")
@@ -354,7 +386,7 @@ def main():
     noise = None
     pairs, shown, was_silent = set(), None, None
     previous = (0, b"")
-    for now, raw in samples(command):
+    for now, raw in buffered(samples(command)):
         x = iohc.to_complex(np.frombuffer(raw, dtype=np.uint8))
         buf = np.concatenate([buf, x])
         # The last sample is from just now. Set against the clock every round:
@@ -369,23 +401,28 @@ def main():
             if start >= limit:
                 break               # next round, with its tail complete
             done_to = end
-            t = buf_t0 + start / FS
+            t = float(buf_t0 + start / FS)
             segment = buf[start:end]
-            offset, frame, info = iohc.decode_burst(segment, FS)
-            mhz = round((FC + (offset or 0)) / 1e6, 4)
+            if end - start < FS * 0.002:
+                continue            # too short for a frame: interference
+            frames, offset = iohc.decode_frames(segment, FS)
             level = round(float(np.abs(segment).max()), 1)
-            if not frame:
-                recorder.burst(t, mhz, level, round((end - start) / FS * 1000, 1),
-                               info, segment)
-                continue
-            # Everything goes in the log, other people's devices too; only the
-            # tracker looks at the addresses.
-            recorder.frame(t, mhz, level, round((end - start) / FS * 1000, 1), frame)
-            pair = (frame["src"], frame["dst"])
-            if pair not in pairs and len(pairs) < 50:
-                pairs.add(pair)
-                log(f"hearing {frame['src']} -> {frame['dst']}")
-            changed |= tracker.frame(t, frame)
+            ms = round((end - start) / FS * 1000, 1)
+            if not frames:
+                recorder.burst(t, round((FC + (offset or 0)) / 1e6, 4), level, ms,
+                               "no frame", segment)
+            # One burst is often two frames: the thermostat's and, right
+            # behind it, the heat pump's answer.
+            for offset, begins, frame in frames:
+                at = float(t + begins / FS)
+                # Everything goes in the log, other people's devices too;
+                # only the tracker looks at the addresses.
+                recorder.frame(at, round((FC + offset) / 1e6, 4), level, ms, frame)
+                pair = (frame["src"], frame["dst"])
+                if pair not in pairs and len(pairs) < 50:
+                    pairs.add(pair)
+                    log(f"hearing {frame['src']} -> {frame['dst']}")
+                changed |= tracker.frame(at, frame)
         chunk_t0 = now - len(x) / FS
         recorder.half_second(chunk_t0, raw, previous)
         previous = (chunk_t0, raw)
