@@ -1,0 +1,73 @@
+# Home Assistant add-on manifest. Built on the host from the Dockerfile, like
+# the SDR capture add-on next to it.
+name: Thermostat radio
+version: "0.1.0"
+slug: thermostat_radio
+description: Read the room and target temperature an Atlantic io-homecontrol thermostat sends its heat pump, with an RTL-SDR stick (receive-only)
+url: https://github.com/bertcoerver/sdr-capture
+
+arch:
+  - aarch64
+  - amd64
+
+# The base image brings its own s6-overlay init, so Supervisor must not add one.
+init: false
+startup: application
+boot: auto
+
+# The SDR stick.
+usb: true
+udev: true
+
+# The entities are set through Home Assistant's REST API.
+homeassistant_api: true
+
+map:
+  # -> /share in the container. The research log goes to
+  #    /share/thermostat-radio, readable over the Samba share add-on.
+  - share:rw
+
+options:
+  thermostat_address: ""
+  heat_pump_address: ""
+  programme_temperature: 17.0
+  gain: "7.1"
+  stale_minutes: 10
+  log_frames: true
+  save_undecoded: true
+  power_entity: ""
+
+schema:
+  # The two devices' io-homecontrol addresses, six hex digits each. Empty:
+  # every thermostat in range is listened to, and the add-on's log shows the
+  # addresses it hears ("hearing aaaaaa -> bbbbbb", thermostat first for the
+  # frames every 105 s). Set them, or a neighbour's thermostat gets mixed in.
+  thermostat_address: match(^([0-9a-fA-F]{6})?$)
+  heat_pump_address: match(^([0-9a-fA-F]{6})?$)
+
+  # The target to show while no override is on and the heat pump has not been
+  # heard saying what its target is. The radio link never carries the
+  # programme's temperature unasked.
+  programme_temperature: float(5,30)
+
+  # Tuner gain in dB, one of the tuner's own steps (FC0012: -9.9 -4.0 7.1 17.9
+  # 19.2), or 0 for automatic. A thermostat nearby overloads the stick at any
+  # gain, and the decoder copes with that.
+  gain: str
+
+  # The entities turn unavailable when the thermostat has not been heard for
+  # this long. It speaks every 105 seconds.
+  stale_minutes: int(4,1440)
+
+  # The research log, in /share/thermostat-radio. log_frames: every decoded
+  # frame (frames-<date>.jsonl) and every value heard (values-<date>.csv),
+  # a few hundred kB a day. save_undecoded: the raw samples of bursts that
+  # did not decode (undecoded/*.cu8), the newest 2000, some 200 MB at most.
+  log_frames: bool
+  save_undecoded: bool
+
+  # An entity whose state to log as well (power-<date>.csv, one line per
+  # change): the electricity meter's power sensor, to see what the heat pump
+  # draws next to what the radio says. Home Assistant keeps such a sensor's
+  # full history for 10 days only. Empty: none.
+  power_entity: str?

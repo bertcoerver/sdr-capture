@@ -1,0 +1,5 @@
+# The same base image as the SDR capture add-on (see ../sdr-capture/build.yaml),
+# so a Pi that has that one needs to download nothing new but numpy.
+build_from:
+  aarch64: ghcr.io/pbkhrv/rtl_433-hass-addons-rtl_433-aarch64:0.7.0
+  amd64: ghcr.io/pbkhrv/rtl_433-hass-addons-rtl_433-amd64:0.7.0
