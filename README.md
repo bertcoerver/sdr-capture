@@ -103,6 +103,8 @@ for `stale_minutes`.
 | `log_frames`            | `true`  | Keep the research log below                                          |
 | `save_undecoded`        | `true`  | Also keep the raw samples of bursts that did not decode              |
 | `save_wakeups`          | `true`  | Also keep everything received while the thermostat asks the heat pump |
+| `log_band`              | `true`  | Log the power per frequency slice once a second                      |
+| `band_days`             | `14`    | Days of those logs to keep (~60 MB a day)                            |
 | `power_entity`          |         | An entity to log as well, e.g. the electricity meter's power sensor  |
 
 For working out what the rest of the traffic means, it logs to
@@ -114,8 +116,13 @@ For working out what the rest of the traffic means, it logs to
 - `values-<date>.csv`: `time,item,raw value,who said it` for every value heard.
   The heat pump's answers are already paired to the item that was asked for,
   so an item can be followed over days and set against other data.
-- `undecoded/*.cu8`: raw samples of undecoded bursts of 1.5 ms and longer, for
-  `iohc_decode.py`. Only the newest 2000 are kept, some 200 MB at most.
+- `undecoded/*.cu8`: raw samples of the bursts no frame was found in. That
+  includes weak ones near 868.95 MHz (a wM-Bus meter's frequency), which get
+  a detector of their own and are saved whole, with 2 ms either side. Only
+  the newest 2000 are kept, some 200 MB at most.
+- `band-<date>.csv`: the power in each of 128 slices of 867.75–870.15 MHz,
+  one line a second, in `rtl_power`'s format, as SDR capture's `power` mode
+  writes it. For signals too weak to be bursts, such as a LoRaWAN uplink.
 
 - `wakeups/*.cu8`: everything the stick received, half a second per file,
   around the moments the thermostat asks the heat pump for values (its screen

@@ -31,12 +31,15 @@ from pathlib import Path
 import numpy as np
 
 import iohc
+import watch
 from state import Tracker
 
 FC = 868.95e6           # the middle io-homecontrol channel
 FS = 2.4e6              # wide enough for all three
 CHUNK = int(FS * 0.5)   # samples per round
 LOOK = int(FS * 0.05)   # kept back for a burst that straddles two rounds
+MARGIN = int(FS * 0.002)    # saved before and after a weak burst
+CLIPPING = 150          # level from which a burst is the thermostat or heat pump
 STALL = 30              # seconds without samples before rtl_sdr is restarted
 BACKLOG = 60            # half seconds of samples that may wait to be decoded
 REPEAT = 60             # seconds between repeats of unchanged states
@@ -189,6 +192,8 @@ class Recorder:
       undecoded/*.cu8       raw samples of the bursts that did not decode
       power-<date>.csv      time, state of the `power_entity` option's entity,
                             one line per change
+      band-<date>.csv       the power in each of 128 slices of the band, once
+                            a second, in rtl_power's format; kept `band_days`
       wakeups/*.cu8         everything the stick received, half a second per
                             file, around the moments the thermostat asks the
                             heat pump for values (its screen waking up): the
@@ -203,8 +208,11 @@ class Recorder:
     KEEP = 2000
     KEEP_WAKEUPS = 80
 
-    def __init__(self, folder, frames, undecoded, power=False, wakeups=False):
-        self.folder = Path(folder) if frames or undecoded or power or wakeups else None
+    def __init__(self, folder, frames, undecoded, power=False, wakeups=False,
+                 band_days=0):
+        self.band_days, self.band_day = band_days, None
+        self.folder = (Path(folder) if frames or undecoded or power or wakeups
+                       or band_days else None)
         self.frames, self.undecoded, self.wakeups = frames, undecoded, wakeups
         self.wakeup_until = 0       # keep saving half seconds until this time
         self.saved = None           # number of .cu8 files, once counted
@@ -252,6 +260,23 @@ class Recorder:
     def value(self, t, item, raw, who):
         if self.frames:
             self._append(t, "values-{}.csv", f"{self._stamp(t)},{item},{raw},{who}")
+
+    def band(self, second, samples, db):
+        """One second of band power, as a line in rtl_power's format."""
+        if not self.band_days:
+            return
+        when = datetime.fromtimestamp(second)
+        low, step = FC - FS / 2, FS / len(db)
+        self._append(second, "band-{}.csv",
+                     f"{when:%Y-%m-%d}, {when:%H:%M:%S}, {low:.0f}, {low + FS:.0f}, "
+                     f"{step:.2f}, {samples}, " + ", ".join(f"{v:.2f}" for v in db))
+        if when.date() != self.band_day:        # a new day: drop the old files
+            self.band_day = when.date()
+            try:
+                for old in sorted(self.folder.glob("band-*.csv"))[: -self.band_days]:
+                    old.unlink()
+            except OSError as err:
+                log(f"cannot remove old band files ({err})")
 
     def power(self, t, state):
         self._append(t, "power-{}.csv", f"{self._stamp(t)},{state}")
@@ -365,7 +390,9 @@ def main():
     power_entity = options.get("power_entity") or ""
     recorder = Recorder(a.log, options.get("log_frames", True),
                         options.get("save_undecoded", True), bool(power_entity),
-                        options.get("save_wakeups", True))
+                        options.get("save_wakeups", True),
+                        options.get("band_days", 14) if options.get("log_band", True) else 0)
+    band = watch.Band()
     tracker = Tracker(options.get("programme_temperature", 17.0),
                       options.get("thermostat_address") or "",
                       options.get("heat_pump_address") or "", saved,
@@ -397,20 +424,25 @@ def main():
         bursts, median = iohc.find_bursts(buf, FS, noise=noise)
         noise = median if noise is None else 0.95 * noise + 0.05 * median
         done_to, changed = 0, False
+        loud, unread = [], []       # spans of their bursts; bursts without a frame
         for start, end in bursts:
             if start >= limit:
                 break               # next round, with its tail complete
             done_to = end
             t = float(buf_t0 + start / FS)
             segment = buf[start:end]
+            level = round(float(np.abs(segment).max()), 1)
+            if level >= CLIPPING:
+                loud.append((start, end))
             if end - start < FS * 0.002:
                 continue            # too short for a frame: interference
             frames, offset = iohc.decode_frames(segment, FS)
-            level = round(float(np.abs(segment).max()), 1)
             ms = round((end - start) / FS * 1000, 1)
             if not frames:
-                recorder.burst(t, round((FC + (offset or 0)) / 1e6, 4), level, ms,
-                               "no frame", segment)
+                unread.append((start, end, t, round((FC + (offset or 0)) / 1e6, 4),
+                               level, ms))
+            else:
+                loud.append((start, end))
             # One burst is often two frames: the thermostat's and, right
             # behind it, the heat pump's answer.
             for offset, begins, frame in frames:
@@ -423,7 +455,32 @@ def main():
                     pairs.add(pair)
                     log(f"hearing {frame['src']} -> {frame['dst']}")
                 changed |= tracker.frame(at, frame)
+
+        # What stands out near 868.95 MHz without being theirs: saved whole,
+        # with a little before and after, also when the detector above saw
+        # only pieces of it or nothing.
+        weak = []
+        for start, end in watch.weak_bursts(buf):
+            if start >= limit:
+                break
+            if any(a < end and start < b for a, b in loud):
+                continue
+            weak.append((start, end))
+            done_to = max(done_to, end)
+            segment = buf[max(0, start - MARGIN) : end + MARGIN]
+            recorder.burst(float(buf_t0 + start / FS),
+                           round((FC + watch.peak_offset(buf[start:end], FS)) / 1e6, 4),
+                           round(float(np.abs(buf[start:end]).max()), 1),
+                           round((end - start) / FS * 1000, 1),
+                           "weak, near the centre", segment)
+        for start, end, t, mhz, level, ms in unread:
+            if not any(a < end and start < b for a, b in weak):
+                recorder.burst(t, mhz, level, ms, "no frame", buf[start:end])
+
         chunk_t0 = now - len(x) / FS
+        second = band.add(chunk_t0, x)
+        if second:
+            recorder.band(*second)
         recorder.half_second(chunk_t0, raw, previous)
         previous = (chunk_t0, raw)
         buf = buf[min(len(buf), max(limit, done_to)):]
