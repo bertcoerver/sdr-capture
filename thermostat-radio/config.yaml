@@ -1,7 +1,7 @@
 # Home Assistant add-on manifest. Built on the host from the Dockerfile, like
 # the SDR capture add-on next to it.
 name: Thermostat radio
-version: "0.1.0"
+version: "0.1.1"
 slug: thermostat_radio
 description: Read the room and target temperature an Atlantic io-homecontrol thermostat sends its heat pump, with an RTL-SDR stick (receive-only)
 url: https://github.com/bertcoerver/sdr-capture
@@ -35,6 +35,7 @@ options:
   stale_minutes: 10
   log_frames: true
   save_undecoded: true
+  save_wakeups: true
   power_entity: ""
 
 schema:
@@ -65,6 +66,10 @@ schema:
   # did not decode (undecoded/*.cu8), the newest 2000, some 200 MB at most.
   log_frames: bool
   save_undecoded: bool
+  # Everything received around the moments the thermostat asks the heat pump
+  # for values (wakeups/*.cu8, 2.4 MB per half second, the newest 80): for
+  # finding the heat pump's answers, which are not decoded yet at every spot.
+  save_wakeups: bool
 
   # An entity whose state to log as well (power-<date>.csv, one line per
   # change): the electricity meter's power sensor, to see what the heat pump

@@ -102,6 +102,7 @@ for `stale_minutes`.
 | `stale_minutes`         | `10`    | Silence after which the entities turn unavailable                    |
 | `log_frames`            | `true`  | Keep the research log below                                          |
 | `save_undecoded`        | `true`  | Also keep the raw samples of bursts that did not decode              |
+| `save_wakeups`          | `true`  | Also keep everything received while the thermostat asks the heat pump |
 | `power_entity`          |         | An entity to log as well, e.g. the electricity meter's power sensor  |
 
 For working out what the rest of the traffic means, it logs to
@@ -116,6 +117,9 @@ For working out what the rest of the traffic means, it logs to
 - `undecoded/*.cu8`: raw samples of undecoded bursts of 1.5 ms and longer, for
   `iohc_decode.py`. Only the newest 2000 are kept, some 200 MB at most.
 
+- `wakeups/*.cu8`: everything the stick received, half a second per file,
+  around the moments the thermostat asks the heat pump for values (its screen
+  waking up). Only the newest 80 are kept, some 190 MB.
 - `power-<date>.csv`: `time,state` of the `power_entity`, one line per change.
   What the heat pump draws is the best lead on when it is heating, and Home
   Assistant keeps a sensor's full history for 10 days only.

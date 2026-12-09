@@ -187,17 +187,24 @@ class Recorder:
       undecoded/*.cu8       raw samples of the bursts that did not decode
       power-<date>.csv      time, state of the `power_entity` option's entity,
                             one line per change
+      wakeups/*.cu8         everything the stick received, half a second per
+                            file, around the moments the thermostat asks the
+                            heat pump for values (its screen waking up): the
+                            material for finding the heat pump's answers
 
     Times are local, with their offset from UTC.
 
-    The .cu8 files are the bulk: at most KEEP of them stay, the oldest go.
+    The .cu8 files are the bulk: at most KEEP of the bursts and KEEP_WAKEUPS
+    of the half seconds (2.4 MB each) stay, the oldest go.
     """
 
     KEEP = 2000
+    KEEP_WAKEUPS = 80
 
-    def __init__(self, folder, frames, undecoded, power=False):
-        self.folder = Path(folder) if frames or undecoded or power else None
-        self.frames, self.undecoded = frames, undecoded
+    def __init__(self, folder, frames, undecoded, power=False, wakeups=False):
+        self.folder = Path(folder) if frames or undecoded or power or wakeups else None
+        self.frames, self.undecoded, self.wakeups = frames, undecoded, wakeups
+        self.wakeup_until = 0       # keep saving half seconds until this time
         self.saved = None           # number of .cu8 files, once counted
         if self.folder:
             self.folder.mkdir(parents=True, exist_ok=True)
@@ -215,10 +222,30 @@ class Recorder:
         except OSError as err:
             log(f"cannot write the log ({err})")
 
-    def frame(self, t, mhz, level, frame):
+    def frame(self, t, mhz, level, ms, frame):
         if self.frames:
             self._append(t, "frames-{}.jsonl", json.dumps(
-                {"time": self._stamp(t), "mhz": mhz, "level": level, **frame}))
+                {"time": self._stamp(t), "mhz": mhz, "level": level, "ms": ms, **frame}))
+        if frame["cmd"] == "46":
+            self.wakeup_until = t + 1.5
+
+    def half_second(self, t0, raw, previous):
+        """Called per round with its samples, t0 their start, and the round
+        before as (t0, samples). Saves them while the thermostat is asking."""
+        if not self.wakeups or t0 > self.wakeup_until:
+            return
+        folder = self.folder / "wakeups"
+        try:
+            folder.mkdir(exist_ok=True)
+            for start, samples in (previous, (t0, raw)):
+                name = f"{self._stamp(start)[:23].replace(':', '')}_{FS / 1e3:.0f}k.cu8"
+                if samples and not (folder / name).exists():
+                    (folder / name).write_bytes(samples)
+            files = sorted(folder.glob("*.cu8"))
+            for old in files[: max(0, len(files) - self.KEEP_WAKEUPS)]:
+                old.unlink()
+        except OSError as err:
+            log(f"cannot save a wake-up ({err})")
 
     def value(self, t, item, raw, who):
         if self.frames:
@@ -305,7 +332,8 @@ def main():
     saved = json.loads(state_file.read_text()) if state_file.exists() else None
     power_entity = options.get("power_entity") or ""
     recorder = Recorder(a.log, options.get("log_frames", True),
-                        options.get("save_undecoded", True), bool(power_entity))
+                        options.get("save_undecoded", True), bool(power_entity),
+                        options.get("save_wakeups", True))
     tracker = Tracker(options.get("programme_temperature", 17.0),
                       options.get("thermostat_address") or "",
                       options.get("heat_pump_address") or "", saved,
@@ -323,13 +351,15 @@ def main():
     command.append("-")
 
     buf = np.zeros(0, dtype=np.complex64)
-    buf_t0, noise = time.time(), None
+    noise = None
     pairs, shown, was_silent = set(), None, None
+    previous = (0, b"")
     for now, raw in samples(command):
         x = iohc.to_complex(np.frombuffer(raw, dtype=np.uint8))
-        if len(buf) == 0:
-            buf_t0 = now - len(x) / FS
         buf = np.concatenate([buf, x])
+        # The last sample is from just now. Set against the clock every round:
+        # counting samples instead would drift, and jump when rtl_sdr restarts.
+        buf_t0 = now - len(buf) / FS
         limit = len(buf) - LOOK
 
         bursts, median = iohc.find_bursts(buf, FS, noise=noise)
@@ -350,15 +380,16 @@ def main():
                 continue
             # Everything goes in the log, other people's devices too; only the
             # tracker looks at the addresses.
-            recorder.frame(t, mhz, level, frame)
+            recorder.frame(t, mhz, level, round((end - start) / FS * 1000, 1), frame)
             pair = (frame["src"], frame["dst"])
             if pair not in pairs and len(pairs) < 50:
                 pairs.add(pair)
                 log(f"hearing {frame['src']} -> {frame['dst']}")
             changed |= tracker.frame(t, frame)
-        keep = min(len(buf), max(limit, done_to))
-        buf_t0 += keep / FS
-        buf = buf[keep:]
+        chunk_t0 = now - len(x) / FS
+        recorder.half_second(chunk_t0, raw, previous)
+        previous = (chunk_t0, raw)
+        buf = buf[min(len(buf), max(limit, done_to)):]
 
         changed |= tracker.tick(now)
         values = tracker.values()

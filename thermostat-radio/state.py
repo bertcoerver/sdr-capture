@@ -142,6 +142,11 @@ class Tracker:
             if degrees is None:
                 return
             self.override_temperature = degrees
+            if not answer:
+                # The thermostat only sends this when someone sets a
+                # temperature by hand, which starts an override. Its own
+                # "override on" follows some seconds later and can get lost.
+                self._set_override(True, t)
             if self.override:
                 self.target, self.target_source = degrees, "override"
         elif item == OVERRIDE_HOURS:
