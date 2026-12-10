@@ -7,7 +7,10 @@ FROM ${BUILD_FROM}
 RUN apk add --no-cache rtl-sdr python3 py3-numpy \
     && command -v rtl_sdr && python3 -c "import numpy"
 
-COPY iohc.py state.py main.py /app/
+# Importing main here makes the build fail, visibly, if one of the files it
+# needs was left out of this COPY (as watch.py was in 0.1.3).
+COPY iohc.py state.py watch.py main.py /app/
+RUN cd /app && python3 -c "import main"
 COPY run.sh /run-thermostat.sh
 RUN chmod a+x /run-thermostat.sh
 

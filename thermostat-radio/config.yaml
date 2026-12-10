@@ -1,7 +1,7 @@
 # Home Assistant add-on manifest. Built on the host from the Dockerfile, like
 # the SDR capture add-on next to it.
 name: Thermostat radio
-version: "0.1.3"
+version: "0.1.4"
 slug: thermostat_radio
 description: Read the room and target temperature an Atlantic io-homecontrol thermostat sends its heat pump, with an RTL-SDR stick (receive-only)
 url: https://github.com/bertcoerver/sdr-capture
